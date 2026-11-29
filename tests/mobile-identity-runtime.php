@@ -143,14 +143,15 @@ foreach (['logout'=>['token'=>'10|'.str_repeat('a',40)],
     foreach ([[], [[503,['error'=>'private upstream error']]],
         ['network',[503,['error'=>'private upstream error']]],
         [[401,[]],[503,[]],'network'],
-        [[200,['revoked'=>false]],[200,['ok'=>true]],[200,'malformed-json']],
-        [[302,[]],[429,[]],[500,[]]]] as $scenario) {
+        [[401,[]],[503,[]],'network','network'],
+        [[200,['revoked'=>false]],[200,['ok'=>true]],[200,'malformed-json'],[200,[]]],
+        [[302,[]],[429,[]],[500,[]],[503,[]]]] as $scenario) {
         $failures=$scenario;$status=200;$upstream=['revoked'=>true];$before=count($seen);
         $response=$controller->handle(logoutRequest($operation,$payload));
-        $expectedAttempts=min(count($scenario)+1,3);
+        $expectedAttempts=min(count($scenario)+1,4);
         same($response->getStatusCode(),200,'logout never traps the client after bounded attempts');
         same(count($seen)-$before,$expectedAttempts,'exact bounded logout attempt count');
-        same($response->getData(true),['revoked'=>count($scenario)<3,'localLogoutAllowed'=>true],'remote revocation is never falsely acknowledged');
+        same($response->getData(true),['revoked'=>count($scenario)<4,'localLogoutAllowed'=>true],'remote revocation is never falsely acknowledged');
         same(str_contains($response->headers->get('Cache-Control'),'no-store'),true,'logout cannot be cached');
         same(str_contains($response->getContent(),'private upstream'),false,'logout errors do not leak upstream details');
         foreach (array_slice($seen,$before) as [$sent,$options]) {
