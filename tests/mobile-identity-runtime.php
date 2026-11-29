@@ -1,7 +1,8 @@
 <?php
 
 if (getenv('STELLAR_RUNTIME_TEST') !== '1' || !getenv('STELLAR_TEST_AUTOLOAD') || !getenv('STELLAR_TEST_USER_SDK')) exit(1);
-require getenv('STELLAR_TEST_AUTOLOAD');
+$loader = require getenv('STELLAR_TEST_AUTOLOAD');
+$loader->setPsr4('App\\', dirname(__DIR__).'/app');
 $sdk = realpath(getenv('STELLAR_TEST_USER_SDK'));
 require $sdk.'/src/UserService.php';
 require dirname(__DIR__).'/app/Http/Controllers/V2/IdentityController.php';
@@ -13,8 +14,10 @@ $app->instance('config', new Illuminate\Config\Repository([
     'stellar-user' => ['base_url' => 'https://identity.example.invalid/api/',
         'username_env_key' => 'TEST_USER', 'password_env_key' => 'TEST_PASSWORD'],
 ]));
-$app->singleton(Illuminate\Contracts\Routing\ResponseFactory::class, fn () => new Illuminate\Routing\ResponseFactory(
-    Mockery::mock(Illuminate\Contracts\View\Factory::class), Mockery::mock(Illuminate\Routing\Redirector::class)));
+$app->singleton(Illuminate\Contracts\Routing\ResponseFactory::class, fn () => new class extends Illuminate\Routing\ResponseFactory {
+    // JSON responses use the real factory method; no view or redirect mock is needed.
+    public function __construct() {}
+});
 Illuminate\Support\Facades\Facade::setFacadeApplication($app);
 putenv('TEST_USER=synthetic-service');
 putenv('TEST_PASSWORD=synthetic-password');
@@ -27,8 +30,14 @@ $http->preventStrayRequests();
 $upstream = ['payload' => 'signed-payload', 'signature' => 'signature'];
 $status = 200;
 $seen = [];
-$http->fake(function ($request, $options) use ($http, &$upstream, &$status, &$seen) {
+$failures = [];
+$http->fake(function ($request, $options) use ($http, &$upstream, &$status, &$seen, &$failures) {
     $seen[] = [$request, $options];
+    if ($failures !== []) {
+        $failure = array_shift($failures);
+        if ($failure === 'network') throw new Illuminate\Http\Client\ConnectionException('synthetic transport failure');
+        return $http->response($failure[1], $failure[0]);
+    }
     return $http->response($upstream, $status);
 });
 Illuminate\Support\Facades\Http::swap($http);
@@ -115,7 +124,7 @@ same($service->token($token)->status(), 401, 'legacy scoped token cannot gain no
 foreach (['finish-renewable'=>['challengeId'=>'synthetic','finishLoginRequest'=>'synthetic-proof'],
     'refresh'=>['refreshToken'=>str_repeat('a',32).'.'.str_repeat('b',43),'requestId'=>str_repeat('c',32)],
     'logout-refresh'=>['refreshToken'=>str_repeat('a',32).'.'.str_repeat('b',43)]] as $operation=>$payload) {
-    $status=200;$upstream=['ok'=>true];
+    $status=200;$upstream=$operation === 'logout-refresh' ? ['revoked'=>true] : ['ok'=>true];
     $request=Illuminate\Http\Request::create('/api/v2/auth/'.$operation,'POST',[],[],[],['CONTENT_TYPE'=>'application/json'],json_encode($payload));
     $route=new Illuminate\Routing\Route('POST','api/v2/auth/{operation}',fn()=>null);$route->bind($request);$request->setRouteResolver(fn()=>$route);
     $before=count($seen);same($controller->handle($request)->getStatusCode(),200,'renewal operation forwarded');
@@ -123,4 +132,47 @@ foreach (['finish-renewable'=>['challengeId'=>'synthetic','finishLoginRequest'=>
     same(end($seen)[1]['allow_redirects'],false,'renewal credentials never follow redirects');
     same(str_contains(end($seen)[0]->url(),$payload['refreshToken']??'synthetic-proof'),false,'credentials absent from URL');
 }
+function logoutRequest(string $operation, array $body): Illuminate\Http\Request {
+    $request=Illuminate\Http\Request::create('/api/v2/auth/'.$operation,'POST',[],[],[],['CONTENT_TYPE'=>'application/json'],json_encode($body));
+    $route=new Illuminate\Routing\Route('POST','api/v2/auth/{operation}',fn()=>null);
+    $route->bind($request);$request->setRouteResolver(fn()=>$route);
+    return $request;
+}
+foreach (['logout'=>['token'=>'10|'.str_repeat('a',40)],
+    'logout-refresh'=>['refreshToken'=>str_repeat('a',32).'.'.str_repeat('b',43)]] as $operation=>$payload) {
+    foreach ([[], [[503,['error'=>'private upstream error']]],
+        ['network',[503,['error'=>'private upstream error']]],
+        [[401,[]],[503,[]],'network'],
+        [[200,['revoked'=>false]],[200,['ok'=>true]],[200,'malformed-json']],
+        [[302,[]],[429,[]],[500,[]]]] as $scenario) {
+        $failures=$scenario;$status=200;$upstream=['revoked'=>true];$before=count($seen);
+        $response=$controller->handle(logoutRequest($operation,$payload));
+        $expectedAttempts=min(count($scenario)+1,3);
+        same($response->getStatusCode(),200,'logout never traps the client after bounded attempts');
+        same(count($seen)-$before,$expectedAttempts,'exact bounded logout attempt count');
+        same($response->getData(true),['revoked'=>count($scenario)<3,'localLogoutAllowed'=>true],'remote revocation is never falsely acknowledged');
+        same(str_contains($response->headers->get('Cache-Control'),'no-store'),true,'logout cannot be cached');
+        same(str_contains($response->getContent(),'private upstream'),false,'logout errors do not leak upstream details');
+        foreach (array_slice($seen,$before) as [$sent,$options]) {
+            same($sent->data(),$payload,'retry preserves only the supplied session credential');
+            same($options['timeout'],3,'logout has a bounded total request timeout');
+            same($options['connect_timeout'],2,'logout connection timeout is bounded');
+            same($options['allow_redirects'],false,'logout credentials never follow redirects');
+            same(str_contains($sent->url(),reset($payload)),false,'logout credentials never enter a URL');
+        }
+    }
+    $failures=[];$before=count($seen);
+    foreach ([[],array_map(fn()=>[], $payload),array_map(fn()=>'invalid',$payload),$payload+['password'=>'forbidden']] as $invalid) {
+        same($controller->handle(logoutRequest($operation,$invalid))->getStatusCode(),401,'malformed logout fails closed');
+    }
+    same(count($seen),$before,'malformed logout makes no upstream calls');
+}
+// Only logout may acknowledge local completion. Session checks and note access
+// must continue rejecting unauthorized credentials and never return fake success.
+$failures=[];$status=401;$upstream=['error'=>'OPAQUE_REJECTED'];$before=count($seen);
+same($controller->handle(logoutRequest('session',['token'=>'10|'.str_repeat('a',40)]))->getStatusCode(),401,'invalid authentication remains rejected');
+same(count($seen),$before+1,'authentication is not retried or converted into success');
+$before=count($seen);
+same($controller->handle(logoutRequest('refresh',['refreshToken'=>str_repeat('a',32).'.'.str_repeat('b',43),'requestId'=>str_repeat('c',32)]))->getStatusCode(),401,'rejected renewal remains rejected');
+same(count($seen),$before+1,'refresh cannot inherit logout retry behavior');
 echo "PASS: $checks isolated mobile gateway checks; fake HTTP only.\n";
