@@ -17,9 +17,9 @@ class NotesUserService extends UserService
         };
         if (! $valid) throw new \InvalidArgumentException();
 
-        // Revocation is idempotent. Bound all three attempts below the mobile
+        // Revocation is idempotent. Bound all four attempts below the mobile
         // request timeout, and never follow a redirect carrying credentials.
-        for ($attempt = 0; $attempt < 3; $attempt++) {
+        for ($attempt = 0; $attempt < 4; $attempt++) {
             try {
                 $response = $this->sessionClient()->connectTimeout(2)->timeout(3)
                     ->post($this->baseUrl.'v2/auth/'.$operation, $body);
