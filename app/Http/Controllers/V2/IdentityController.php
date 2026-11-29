@@ -55,14 +55,17 @@ final class IdentityController extends Controller
                 if ($actual !== $expected || array_filter($body, fn ($value) => ! is_string($value)) !== []) {
                     throw new \InvalidArgumentException();
                 }
+                if (in_array($operation, ['logout', 'logout-refresh'], true)) {
+                    if (! $this->users instanceof \App\Services\NotesUserService) throw new \RuntimeException();
+                    return response()->json($this->users->logoutWithRetries($operation, $body), 200, $headers);
+                }
                 $response = match ($operation) {
                     'method' => $this->users->getLoginMethod($body['email'], $body['nonce']),
                     'start' => $this->users->startOpaqueLogin($body['email'], $body['startLoginRequest']),
                     'finish' => $this->users->finishOpaqueLogin($body['challengeId'], $body['finishLoginRequest']),
-                    'finish-renewable', 'refresh', 'logout-refresh' => $this->users instanceof \App\Services\NotesUserService
+                    'finish-renewable', 'refresh' => $this->users instanceof \App\Services\NotesUserService
                         ? $this->users->renewableOpaqueSession($operation, $body) : throw new \RuntimeException(),
                     'session' => $this->users->inspectOpaqueSession($body['token']),
-                    'logout' => $this->users->logoutOpaqueSession($body['token']),
                 };
             }
             if (! $response->successful()) {

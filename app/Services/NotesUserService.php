@@ -6,6 +6,38 @@ use StellarSecurity\UserApiLaravel\UserService;
 
 class NotesUserService extends UserService
 {
+    public function logoutWithRetries(string $operation, #[\SensitiveParameter] array $body): array
+    {
+        $valid = match ($operation) {
+            'logout' => array_keys($body) === ['token'] && is_string($body['token'])
+                && strlen($body['token']) <= 256 && preg_match('/^[1-9][0-9]*\|[A-Za-z0-9]{40}$/D', $body['token']),
+            'logout-refresh' => array_keys($body) === ['refreshToken'] && is_string($body['refreshToken'])
+                && preg_match('/^[a-f0-9]{32}\.[A-Za-z0-9_-]{43}$/D', $body['refreshToken']),
+            default => false,
+        };
+        if (! $valid) throw new \InvalidArgumentException();
+
+        // Revocation is idempotent. Bound all three attempts below the mobile
+        // request timeout, and never follow a redirect carrying credentials.
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            try {
+                $response = $this->sessionClient()->connectTimeout(2)->timeout(3)
+                    ->post($this->baseUrl.'v2/auth/'.$operation, $body);
+                if ($response->successful() && strlen($response->body()) <= 65536
+                    && $response->json('revoked') === true) {
+                    return ['revoked' => true, 'localLogoutAllowed' => true];
+                }
+            } catch (\Illuminate\Http\Client\ConnectionException) {
+                // No credential or transport exception details leave this boundary.
+            }
+        }
+
+        // Ending local access must not depend on a remote service being online.
+        // This is deliberately NOT a claim that remote credentials were revoked.
+        // No note write or authentication decision uses this acknowledgement.
+        return ['revoked' => false, 'localLogoutAllowed' => true];
+    }
+
     public function renewableOpaqueSession(string $operation, #[\SensitiveParameter] array $body): Response
     {
         if (!in_array($operation, ['finish-renewable', 'refresh', 'logout-refresh'], true)) throw new \InvalidArgumentException();
