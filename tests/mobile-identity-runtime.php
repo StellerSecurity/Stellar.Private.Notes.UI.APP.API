@@ -138,6 +138,19 @@ function logoutRequest(string $operation, array $body): Illuminate\Http\Request 
     $route->bind($request);$request->setRouteResolver(fn()=>$route);
     return $request;
 }
+foreach (['finish-renewable'=>['challengeId'=>'synthetic','finishLoginRequest'=>'synthetic-proof'],
+    'refresh'=>['refreshToken'=>str_repeat('d',32).'.'.str_repeat('e',43),'requestId'=>str_repeat('f',32)]] as $operation=>$payload) {
+    $status=200;$upstream=['ok'=>true];$payload['sessionPolicy']='notes-14d-v1';$before=count($seen);
+    same($controller->handle(logoutRequest($operation,$payload))->getStatusCode(),200,'fourteen-day capability forwarded');
+    same(count($seen),$before+1,'capable request forwarded exactly once');
+    same(end($seen)[0]->data(),$payload,'fixed policy preserved in JSON');
+    foreach (['notes-365d-v1', '', 1209600, null, ['notes-14d-v1']] as $bad) {
+        $before=count($seen);same($controller->handle(logoutRequest($operation,[...$payload,'sessionPolicy'=>$bad]))->getStatusCode(),401,'unsupported policy rejected');
+        same(count($seen),$before,'unsupported policy never forwarded');
+    }
+}
+$before=count($seen);same($controller->handle(logoutRequest('logout-refresh',['refreshToken'=>str_repeat('a',32).'.'.str_repeat('b',43),'sessionPolicy'=>'notes-14d-v1']))->getStatusCode(),401,'policy forbidden on logout');
+same(count($seen),$before,'logout policy never forwarded');
 foreach (['logout'=>['token'=>'10|'.str_repeat('a',40)],
     'logout-refresh'=>['refreshToken'=>str_repeat('a',32).'.'.str_repeat('b',43)]] as $operation=>$payload) {
     foreach ([[], [[503,['error'=>'private upstream error']]],
