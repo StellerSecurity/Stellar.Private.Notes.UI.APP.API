@@ -49,6 +49,11 @@ final class IdentityController extends Controller
                     'session', 'logout' => ['token'],
                     default => throw new \InvalidArgumentException(),
                 };
+                if (array_key_exists('sessionPolicy', $body)) {
+                    if (!in_array($operation, ['finish-renewable', 'refresh'], true)
+                        || $body['sessionPolicy'] !== 'notes-14d-v1') throw new \InvalidArgumentException();
+                    $expected[] = 'sessionPolicy';
+                }
                 $actual = array_keys($body);
                 sort($actual);
                 sort($expected);
