@@ -2,6 +2,9 @@
 namespace App\Services;
 
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 
 /** Optional hints only. Never carries note content, IDs or app authentication tokens. */
 class NotesRealtimeService
@@ -31,16 +34,36 @@ class NotesRealtimeService
     }
     private function identityToken(): string
     {
-        $endpoint = (string)config('realtime.identity_endpoint');
-        $header = (string)config('realtime.identity_header');
-        if ($endpoint === '' || $header === '') throw new \RuntimeException('Managed identity unavailable');
-        // Endpoint comes solely from Azure App Service settings, never from a request.
-        $result = Http::withoutRedirecting()->connectTimeout(1)->timeout(3)
-            ->withHeaders(['X-IDENTITY-HEADER' => $header])->get($endpoint, [
-                'resource' => 'https://webpubsub.azure.com', 'api-version' => '2019-08-01',
-            ])->throw()->json();
-        if (!is_string($result['access_token'] ?? null)) throw new \RuntimeException('Managed identity unavailable');
-        return $result['access_token'];
+        try {
+            // Azure rotates these per-container values independently of Laravel's config cache.
+            $endpoint = getenv('IDENTITY_ENDPOINT');
+            $header = getenv('IDENTITY_HEADER');
+            if (!is_string($endpoint) || $endpoint === '' || !is_string($header) || $header === '') {
+                throw new \RuntimeException('Managed identity unavailable');
+            }
+            $result = Http::withoutRedirecting()->connectTimeout(1)->timeout(3)
+                ->withHeaders(['X-IDENTITY-HEADER' => $header])->get($endpoint, [
+                    'resource' => 'https://webpubsub.azure.com', 'api-version' => '2019-08-01',
+                ])->throw()->json();
+            if (!is_string($result['access_token'] ?? null) || $result['access_token'] === '') {
+                throw new \RuntimeException('Managed identity unavailable');
+            }
+            return $result['access_token'];
+        } catch (\Throwable $error) {
+            $this->failed('managed_identity', $error);
+            throw new \RuntimeException('Realtime unavailable');
+        }
+    }
+    private function failed(string $upstream, \Throwable $error): void
+    {
+        try {
+            Log::warning('Notes realtime upstream failure', [
+                'upstream' => $upstream,
+                'kind' => $error instanceof RequestException ? 'http' : ($error instanceof ConnectionException ? 'connection' : 'configuration_or_response'),
+                'status' => $error instanceof RequestException ? $error->response->status() : null,
+            ]);
+        } catch (\Throwable) {
+        }
     }
     private function request()
     {
@@ -59,8 +82,14 @@ class NotesRealtimeService
             'api-version' => '2024-01-01', 'userId' => $channel, 'minutesToExpire' => 1,
         ]);
         // No roles or groups: clients cannot subscribe to others or publish to clients.
-        $result = $this->request()->post($url)->throw()->json();
-        if (!is_string($result['token'] ?? null)) throw new \RuntimeException('Realtime unavailable');
+        $request = $this->request();
+        try {
+            $result = $request->post($url)->throw()->json();
+            if (!is_string($result['token'] ?? null) || $result['token'] === '') throw new \RuntimeException('Realtime unavailable');
+        } catch (\Throwable $error) {
+            $this->failed('negotiate', $error);
+            throw new \RuntimeException('Realtime unavailable');
+        }
         return ['enabled' => true, 'expires_at' => $expires * 1000,
             'url' => str_replace('https://', 'wss://', $endpoint).'/client/hubs/notes?access_token='.rawurlencode($result['token'])];
     }
@@ -72,8 +101,7 @@ class NotesRealtimeService
             $this->request()->withBody('{"type":"notes.changed"}', 'application/json')
                 ->post(config('realtime.endpoint').'/api/hubs/notes/users/'.$channel.'/:send?api-version=2024-01-01')->throw();
         } catch (\Throwable $error) {
-            // Notification failure must never fail an already successful note mutation.
-            // Do not log exception URLs/headers because they may contain credentials.
+            $this->failed('publish', $error);
         }
     }
 }

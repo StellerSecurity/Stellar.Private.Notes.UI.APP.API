@@ -48,6 +48,7 @@ stages:
         php tests/controller-contract.php
         php tests/performance-meter.php
         php tests/realtime-security-contract.php
+        php tests/realtime-runtime-identity.php
         php tests/upstream-errors-contract.php
         php -l app/Services/NotesRealtimeService.php
         php -l app/Http/Controllers/V1/NotesRealtimeController.php
